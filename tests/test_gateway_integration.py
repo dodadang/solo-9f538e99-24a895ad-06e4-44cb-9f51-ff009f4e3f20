@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import gateway
 from app.experts import EXPERT_MATRICES, skip_error_bound
+from app.quantization import dequantize_vector
 
 
 class FakeWorkers:
@@ -36,13 +37,18 @@ class FakeWorkers:
         return {"card_id": card, "resident_expert": expert_id, "ok": True}
 
     async def compute(self, card: str, expert_id: int,
-                      items: list[tuple[str, list[float]]]):
+                      items: list[dict]):
         assert expert_id == self.resident[card], (
             f"卡 {card} 驻留 {self.resident[card]} 却被要求算 {expert_id}")
         outputs = []
-        for tid, vec in items:
+        for it in items:
+            if it.get("quantized") is not None:
+                q = it["quantized"]
+                vec = dequantize_vector(q["codes"], q["scale"])
+            else:
+                vec = it["vector"]
             y = EXPERT_MATRICES[expert_id] @ np.asarray(vec, dtype=float)
-            outputs.append({"token_id": tid, "output": y.tolist()})
+            outputs.append({"token_id": it["token_id"], "output": y.tolist()})
         self.compute_calls[card] += 1
         return {"card_id": card, "expert_id": expert_id,
                 "batch_size": len(items), "outputs": outputs}

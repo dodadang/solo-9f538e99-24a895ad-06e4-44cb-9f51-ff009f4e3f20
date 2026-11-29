@@ -11,8 +11,9 @@ import os
 import numpy as np
 from fastapi import FastAPI, HTTPException
 
-from .experts import EXPERT_IDS, expert_output, matrix_snapshot
+from .experts import DIM_IN, EXPERT_IDS, expert_output, matrix_snapshot
 from .models import ComputeIn, SwapIn
+from .quantization import dequantize_vector
 
 CARD_ID = os.environ.get("CARD_ID", "A")
 INITIAL_EXPERT = int(os.environ.get("INITIAL_EXPERT", "0"))
@@ -61,7 +62,11 @@ def swap_in(body: SwapIn) -> dict:
 
 @app.post("/compute")
 def compute(body: ComputeIn) -> dict:
-    """按专家成批实算：一次调用处理一个专家下的多条 token。"""
+    """按专家成批实算：一次调用处理一个专家下的多条 token。
+
+    每条输入可以是原精度 FP32 向量，也可以是 int8 量化载荷；量化载荷先在
+    本卡（执行卡）还原成浮点，再走与原精度完全相同的 FP32 线性映射。
+    """
     if body.expert_id != _state["resident"]:
         raise HTTPException(
             409,
@@ -69,14 +74,28 @@ def compute(body: ComputeIn) -> dict:
             f"无法计算专家 {body.expert_id}（需要先换入）",
         )
     outputs = []
-    for tid, vec in zip(body.token_ids, body.vectors):
+    for item in body.items:
+        if item.quantized is not None:
+            if len(item.quantized.codes) != DIM_IN:
+                raise HTTPException(
+                    400, f"量化向量维度必须为 {DIM_IN}")
+            vec = dequantize_vector(item.quantized.codes,
+                                    item.quantized.scale)
+            encoding = "int8"
+        else:
+            vec = item.vector
+            encoding = "fp32"
         y = expert_output(body.expert_id, np.asarray(vec, dtype=float))
-        outputs.append({"token_id": tid, "output": y.tolist()})
+        outputs.append({
+            "token_id": item.token_id,
+            "encoding": encoding,
+            "output": y.tolist(),
+        })
     _state["compute_calls"] += 1
     return {
         "card_id": CARD_ID,
         "expert_id": body.expert_id,
-        "batch_size": len(body.token_ids),
+        "batch_size": len(body.items),
         "outputs": outputs,
     }
 

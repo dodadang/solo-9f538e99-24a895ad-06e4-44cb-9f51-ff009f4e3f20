@@ -24,7 +24,13 @@ from .models import (
     OpenBatchRequest,
     SessionRequest,
 )
-from .planner import Action, PlanResult, plan_full, plan_partial, CARD_A, CARD_B
+from .planner import Action, PlanResult, plan_full, plan_partial
+from .quantization import (
+    fp32_vector_bytes,
+    int8_vector_bytes,
+    quant_error_bound,
+    quantize_vector,
+)
 
 WORKER_URL = {
     "A": os.environ.get("WORKER_A_URL", "http://worker-a:8000"),
@@ -56,8 +62,11 @@ class BatchState:
         self.results: dict[str, dict] = {}
         self.swap_limit = 0
         self.cross_limit = 0
+        self.cross_byte_limit: Optional[int] = None
         self.swaps_used = 0
         self.cross_used = 0
+        self.cross_bytes_used = 0
+        self.cross_transfers: list[dict] = []
         self.status = "idle"          # idle / running / delivered / infeasible
         self.fail_swap_index: Optional[int] = None
         self.swap_call_count = 0
@@ -87,14 +96,21 @@ async def worker_swap(card: str, expert_id: int, simulate_failure: bool) -> dict
 
 
 async def worker_compute(card: str, expert_id: int,
-                         items: list[tuple[str, list[float]]]) -> dict:
+                         items: list[dict]) -> dict:
+    """对一个 (卡, 专家) 成批实算。
+
+    items: [{"token_id", "encoding": "fp32"|"int8", "vector"? , "quantized"?}]
+    """
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.post(
             f"{WORKER_URL[card]}/compute",
             json={
                 "expert_id": expert_id,
-                "token_ids": [t for t, _ in items],
-                "vectors": [v for _, v in items],
+                "items": [
+                    {"token_id": it["token_id"], "vector": it.get("vector"),
+                     "quantized": it.get("quantized")}
+                    for it in items
+                ],
             },
         )
     if resp.status_code != 200:
@@ -126,10 +142,15 @@ def _serialise_plan(plan: PlanResult) -> dict:
         "note": plan.note,
         "swaps_used": plan.swaps_used,
         "cross_used": plan.cross_used,
+        "cross_bytes_used": plan.bytes_used,
+        "quantized_cross_used": plan.quantized_cross_used,
         "fully_computed_tokens": plan.fully_computed,
         "delivered": plan.delivered,
         "dropped": plan.dropped,
         "skipped": [{"token_id": t, "expert_id": e} for t, e in plan.skipped],
+        "quantized": [
+            {"token_id": t, "expert_id": e} for t, e in plan.quantized
+        ],
         "actions": [a.__dict__ for a in plan.actions],
     }
 
@@ -139,7 +160,9 @@ def _new_record() -> dict:
         "output": [0.0] * DIM_OUT,
         "computed_experts": [],
         "skipped_experts": [],
+        "quantized_experts": [],
         "skip_bounds": {},
+        "quant_bounds": {},
         "status": "pending",
         "fully_computed": False,
         "error_bound": None,
@@ -147,17 +170,24 @@ def _new_record() -> dict:
     }
 
 
-def _stage_compute(token_id: str, expert_id: int) -> None:
+def _stage_compute(token_id: str, expert_id: int, quantized: bool) -> None:
     """登记一条待实算贡献的系数（输出由 worker 批量返回后加权）。"""
     tok = STATE.tokens[token_id]
     coef = float(tok["coefficients"][tok["experts"].index(expert_id)])
     rec = STATE.results.setdefault(token_id, _new_record())
-    rec["_pending"][expert_id] = coef
+    rec["_pending"][expert_id] = {"coef": coef, "quantized": quantized}
+    if quantized:
+        scale = quantize_vector(tok["vector"])[1]
+        bound = quant_error_bound(expert_id, coef, scale)
+        rec["quant_bounds"][expert_id] = bound
+        if expert_id not in rec["quantized_experts"]:
+            rec["quantized_experts"].append(expert_id)
 
 
 def _apply_worker_output(token_id: str, expert_id: int, y: list[float]) -> None:
     rec = STATE.results[token_id]
-    coef = rec["_pending"].pop(expert_id)
+    pending = rec["_pending"].pop(expert_id)
+    coef = pending["coef"]
     rec["output"] = [o + coef * v for o, v in zip(rec["output"], y)]
     if expert_id not in rec["computed_experts"]:
         rec["computed_experts"].append(expert_id)
@@ -182,7 +212,11 @@ def _try_finalise(token_id: str) -> bool:
         return False
     decided = set(rec["computed_experts"]) | set(rec["skipped_experts"])
     if set(tok["experts"]) <= decided and not rec["_pending"]:
-        rec["error_bound"] = sum(rec["skip_bounds"].values())
+        # 逐分量误差界 = 省算误差合计 + 量化误差合计（两类相加不超过 cap）
+        rec["error_bound"] = (
+            sum(rec["skip_bounds"].values())
+            + sum(rec["quant_bounds"].values())
+        )
         rec["fully_computed"] = len(rec["skipped_experts"]) == 0
         rec["status"] = "delivered"
         return True
@@ -234,22 +268,59 @@ def _schedule(actions: list[Action], eligible: set[str]) -> list[dict]:
 
 
 async def _flush_compute(pending: dict) -> None:
-    """pending: {(card, expert_id): [(token_id, vector), ...]} 按专家成批实算。"""
-    for (card, expert_id), items in sorted(pending.items()):
+    """pending: {(card, expert_id): [Action, ...]} 按专家成批实算。
+
+    本地实算发原精度向量；跨卡实算按规划动作发原精度或 int8 量化载荷，
+    并按实际传输的二进制正文（量化含缩放参数）累计字节额度。
+    """
+    for (card, expert_id), acts in sorted(pending.items()):
+        items: list[dict] = []
+        cross_items: list[str] = []
+        quant_items: list[str] = []
+        batch_bytes = 0
+        for a in acts:
+            tid = a.token_id
+            vec = STATE.tokens[tid]["vector"]
+            if a.quantized:
+                codes, scale = quantize_vector(vec)
+                items.append({
+                    "token_id": tid, "encoding": "int8",
+                    "quantized": {"codes": codes, "scale": scale},
+                })
+                nbytes = int8_vector_bytes(DIM_IN)
+                quant_items.append(tid)
+            else:
+                items.append({
+                    "token_id": tid, "encoding": "fp32", "vector": vec,
+                })
+                nbytes = fp32_vector_bytes(DIM_IN)
+            if a.cross:
+                cross_items.append(tid)
+                batch_bytes += nbytes
+                STATE.cross_bytes_used += nbytes
+                STATE.cross_transfers.append({
+                    "token_id": tid,
+                    "expert_id": expert_id,
+                    "from_card": STATE.tokens[tid]["home_card"],
+                    "to_card": card,
+                    "encoding": "int8" if a.quantized else "fp32",
+                    "bytes": nbytes,
+                })
         data = await worker_compute(card, expert_id, items)
-        cross_items = [tid for tid, _ in items
-                       if STATE.tokens[tid]["home_card"] != card]
         STATE.cross_used += len(cross_items)
         STATE.compute_batches.append({
             "card": card,
             "expert_id": expert_id,
-            "token_ids": [tid for tid, _ in items],
-            "batch_size": len(items),
+            "token_ids": [a.token_id for a in acts],
+            "batch_size": len(acts),
             "cross_token_ids": cross_items,
+            "quantized_token_ids": quant_items,
+            "cross_bytes": batch_bytes,
         })
         STATE.execution_log.append({
             "event": "compute_batch", "card": card, "expert_id": expert_id,
-            "batch_size": len(items), "cross_count": len(cross_items),
+            "batch_size": len(acts), "cross_count": len(cross_items),
+            "quantized_count": len(quant_items), "cross_bytes": batch_bytes,
         })
         for row in data["outputs"]:
             _apply_worker_output(row["token_id"], expert_id, row["output"])
@@ -263,7 +334,7 @@ async def _run_steps(steps: list[dict], fail_enabled: bool,
                      ) -> Optional[str]:
     """执行调度步骤；返回 'failed' 表示发生了模拟换入失败（调用方负责重排）。"""
     skip_precomputed = skip_precomputed or set()
-    pending: dict[tuple[str, int], list[tuple[str, list[float]]]] = {}
+    pending: dict[tuple[str, int], list[Action]] = {}
 
     for step in steps:
         if step["type"] == "drop":
@@ -296,18 +367,21 @@ async def _run_steps(steps: list[dict], fail_enabled: bool,
                 STATE.fail_swap_index or 1
             )
             if inject:
-                # 模拟一次换入失败：照计次数，驻留与已有结果保持不变
+                # 模拟一次换入失败：照计次数，驻留与已有结果保持不变；
+                # 已用跨卡字节、已算贡献与对应误差全部保留，只按余额重排
                 STATE.swaps_used += 1
                 STATE.failure_record = {
                     "swap_call": STATE.swap_call_count,
                     "card": a.card,
                     "expert_id": a.expert_id,
                     "resident_kept": STATE.residency[a.card],
+                    "cross_bytes_used_at_failure": STATE.cross_bytes_used,
                 }
                 STATE.execution_log.append({
                     "event": "swap_failed", "card": a.card,
                     "expert_id": a.expert_id,
                     "swap_used_after": STATE.swaps_used,
+                    "cross_bytes_used": STATE.cross_bytes_used,
                 })
                 return "failed"
             await worker_swap(a.card, a.expert_id, False)
@@ -324,10 +398,9 @@ async def _run_steps(steps: list[dict], fail_enabled: bool,
             for a in step["actions"]:
                 if (a.token_id, a.expert_id) in skip_precomputed:
                     continue  # 失败前已实算，复用部分和
-                vec = STATE.tokens[a.token_id]["vector"]
-                _stage_compute(a.token_id, a.expert_id)
+                _stage_compute(a.token_id, a.expert_id, a.quantized)
                 pending.setdefault((step["card"], step["expert_id"]), []).append(
-                    (a.token_id, vec)
+                    a
                 )
 
     await _flush_compute(pending)
@@ -372,9 +445,24 @@ async def _replan_after_failure(undelivered_set: set[str]) -> None:
 
     swap_left = STATE.swap_limit - STATE.swaps_used
     cross_left = STATE.cross_limit - STATE.cross_used
+    # 字节额度与已占用误差同样保留：已传输的跨卡字节不重复计，失败前已发生
+    # 的省算/量化误差继续占用各 token 的 error_cap
+    byte_left = (
+        None if STATE.cross_byte_limit is None
+        else STATE.cross_byte_limit - STATE.cross_bytes_used
+    )
+    pre_error: dict[str, float] = {}
+    for tid in remaining:
+        rec = STATE.results.get(tid)
+        if rec is not None:
+            pre_error[tid] = (
+                sum(rec["skip_bounds"].values())
+                + sum(rec["quant_bounds"].values())
+            )
     plan = plan_partial(
         _token_payloads(remaining), STATE.residency, swap_left, cross_left,
-        precomputed=precomputed, pre_skipped=pre_skipped,
+        byte_limit=byte_left,
+        precomputed=precomputed, pre_skipped=pre_skipped, pre_error=pre_error,
     )
     STATE.plan_log.append(
         {"stage": "replan_after_failure", **_serialise_plan(plan)}
@@ -434,31 +522,34 @@ async def create_session(body: SessionRequest) -> dict:
 
 @app.post("/batch/plan")
 def dry_run(body: BatchRequest) -> dict:
-    """只规划不开批：返回双限内的最优方案与批次用量，不产生副作用。"""
+    """只规划不开批：返回三限内的最优方案与批次用量，不产生副作用。"""
     plan = plan_full(
         [t.model_dump() for t in body.tokens],
         STATE.initial_residency,
         body.swap_limit,
         body.cross_limit,
+        byte_limit=body.cross_byte_limit,
     )
     return _serialise_plan(plan)
 
 
 @app.post("/batch/open")
 async def open_batch(body: OpenBatchRequest) -> dict:
-    """开批：双限内能交齐才执行；否则 409 标明未完成，不动 worker。"""
+    """开批：换入次数、跨卡条数、跨卡字节三限内能交齐才执行；否则 409。"""
     payloads = [t.model_dump() for t in body.tokens]
     plan = plan_full(payloads, STATE.initial_residency,
-                     body.swap_limit, body.cross_limit)
+                     body.swap_limit, body.cross_limit,
+                     byte_limit=body.cross_byte_limit)
     if not plan.feasible:
         # 同时给出部分最优解，说明最多能交付多少
         partial = plan_partial(payloads, STATE.initial_residency,
-                               body.swap_limit, body.cross_limit)
+                               body.swap_limit, body.cross_limit,
+                               byte_limit=body.cross_byte_limit)
         STATE.status = "infeasible"
         STATE.last_plan = partial
         STATE.plan_log = [{"stage": "open_rejected", **_serialise_plan(partial)}]
         raise HTTPException(409, detail={
-            "message": "双限内无法交齐全部 token，不开批",
+            "message": "三限内无法交齐全部 token，不开批",
             "best_partial": _serialise_plan(partial),
         })
 
@@ -469,6 +560,7 @@ async def open_batch(body: OpenBatchRequest) -> dict:
     STATE.results = {}
     STATE.swap_limit = body.swap_limit
     STATE.cross_limit = body.cross_limit
+    STATE.cross_byte_limit = body.cross_byte_limit
     STATE.fail_swap_index = body.fail_swap_index
     STATE.status = "running"
     STATE.plan_log = [{"stage": "initial", **_serialise_plan(plan)}]
@@ -493,14 +585,25 @@ async def open_batch(body: OpenBatchRequest) -> dict:
 
 @app.get("/batch")
 def batch_status() -> dict:
+    byte_remaining = (
+        None if STATE.cross_byte_limit is None
+        else STATE.cross_byte_limit - STATE.cross_bytes_used
+    )
     return {
         "status": STATE.status,
         "initial_residency": STATE.initial_residency,
         "residency_now": STATE.residency,
-        "limits": {"swap": STATE.swap_limit, "cross": STATE.cross_limit},
+        "limits": {
+            "swap": STATE.swap_limit,
+            "cross": STATE.cross_limit,
+            "cross_bytes": STATE.cross_byte_limit,
+        },
         "usage": {
             "swaps_used": STATE.swaps_used,
             "cross_used": STATE.cross_used,
+            "cross_bytes_used": STATE.cross_bytes_used,
+            "cross_bytes_remaining": byte_remaining,
+            "cross_transfers": STATE.cross_transfers,
             "swap_remaining": STATE.swap_limit - STATE.swaps_used,
             "cross_remaining": STATE.cross_limit - STATE.cross_used,
             "compute_batches": STATE.compute_batches,
@@ -535,7 +638,9 @@ def token_status(token_id: str) -> dict:
         "fully_computed": rec.get("fully_computed"),
         "computed_experts": rec.get("computed_experts", []),
         "skipped_experts": rec.get("skipped_experts", []),
+        "quantized_experts": rec.get("quantized_experts", []),
         "skip_error_bounds": rec.get("skip_bounds", {}),
+        "quant_error_bounds": rec.get("quant_bounds", {}),
         "error_bound": rec.get("error_bound"),
     }
 

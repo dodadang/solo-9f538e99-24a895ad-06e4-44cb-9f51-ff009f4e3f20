@@ -65,6 +65,12 @@ class TokenIn(BaseModel):
 class BatchRequest(BaseModel):
     swap_limit: int = Field(..., ge=0, description="全批换入次数上限")
     cross_limit: int = Field(..., ge=0, description="跨卡送算条数上限")
+    cross_byte_limit: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="跨卡输入字节总额度（按实际传输的二进制向量正文计，"
+                    "int8 量化含缩放参数）；留空表示不限制",
+    )
     tokens: list[TokenIn] = Field(..., min_length=1, max_length=6)
 
     @model_validator(mode="after")
@@ -85,16 +91,41 @@ class OpenBatchRequest(BatchRequest):
     )
 
 
-class ComputeIn(BaseModel):
-    expert_id: int
-    token_ids: list[str] = Field(..., min_length=1)
-    vectors: list[list[float]] = Field(..., min_length=1)
+class QuantizedVector(BaseModel):
+    """int8 量化载荷：整数码 + 一个 FP32 缩放参数，执行卡先还原再实算。"""
+
+    codes: list[int] = Field(..., min_length=1, description="int8 整数码")
+    scale: float = Field(..., ge=0.0, description="逐向量缩放参数 s，x̂ = s·q")
+
+    @field_validator("codes")
+    @classmethod
+    def _code_bounds(cls, v: list[int]) -> list[int]:
+        if any(q < -127 or q > 127 for q in v):
+            raise ValueError("int8 整数码必须落在 [-127, 127] 内")
+        return v
+
+
+class ComputeItem(BaseModel):
+    token_id: str = Field(..., min_length=1)
+    vector: Optional[list[float]] = Field(
+        default=None, description="原精度 FP32 输入（本地或原精度跨卡）")
+    quantized: Optional[QuantizedVector] = Field(
+        default=None, description="int8 量化输入（量化跨卡）；与 vector 二选一")
 
     @model_validator(mode="after")
-    def _aligned(self) -> "ComputeIn":
-        if len(self.token_ids) != len(self.vectors):
-            raise ValueError("token_ids 与 vectors 条数必须一致")
+    def _exactly_one(self) -> "ComputeItem":
+        if (self.vector is None) == (self.quantized is None):
+            raise ValueError("vector 与 quantized 必须且只能提供一个")
         return self
+
+
+class ComputeIn(BaseModel):
+    expert_id: int
+    items: list[ComputeItem] = Field(..., min_length=1)
+
+    @property
+    def token_ids(self) -> list[str]:
+        return [it.token_id for it in items]
 
 
 class SwapIn(BaseModel):

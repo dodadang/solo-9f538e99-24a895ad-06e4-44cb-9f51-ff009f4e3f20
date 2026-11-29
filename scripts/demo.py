@@ -7,8 +7,9 @@
   1. /docs 所需的初始驻留设置；
   2. 无解批次被 409 拒绝（不开批、不动 worker）；
   3. 正常批次按专家成批实算、加权求和、误差界为 0；
-  4. 模拟一次换入失败后的省算恢复路径；
-  5. 已交付/未完成 token 的逐条查询与批次用量。
+  4. 跨卡字节额度收紧时自动改走 int8 量化跨卡（执行卡还原实算）；
+  5. 模拟一次换入失败后的省算恢复路径（字节/误差保留）；
+  6. 已交付/未完成 token 的逐条查询与批次用量。
 """
 from __future__ import annotations
 
@@ -26,6 +27,13 @@ for _p in ("/tmp/pylibs",):
 import httpx
 
 from app.experts import EXPERT_MATRICES, skip_error_bound  # noqa: F401,E402
+from app.quantization import (  # noqa: F401,E402
+    fp32_vector_bytes,
+    int8_vector_bytes,
+    quant_error_bound,
+    quantize_vector,
+)
+from app.experts import DIM_IN  # noqa: E402
 
 
 def pp(title: str, payload) -> None:
@@ -94,9 +102,41 @@ def main(base: str) -> None:
                        for t in st2["tokens"]],
         })
 
-        # 5. 逐条查询
+        # 5. 跨卡字节额度收紧：专家1 驻留卡 B，token 归属卡 A，
+        #    FP32 正文 16 字节装不下，自动改 int8（8 字节，含缩放参数）
+        #    先把上一批的 token 查完（后续 /session 会清空批次状态）
         for tid in ("t1", "t2", "t3"):
             pp(f"查询 {tid}", cli.get(f"/tokens/{tid}").json())
+
+        cli.post("/session", json={"card_a_expert": 0, "card_b_expert": 1})
+        qvec = [0.1, -0.2, 0.3, -0.4]
+        scale = quantize_vector(qvec)[1]
+        qcap = quant_error_bound(1, 0.5, scale) + 0.5
+        q_token = {"token_id": "q1", "home_card": "A", "vector": qvec,
+                   "experts": [0, 1], "coefficients": [0.5, 0.5],
+                   "error_cap": qcap}
+        q_body = {"swap_limit": 0, "cross_limit": 1,
+                  "cross_byte_limit": fp32_vector_bytes(DIM_IN) - 1,
+                  "tokens": [q_token]}
+        plan = cli.post("/batch/plan", json=q_body).json()
+        pp("字节收紧后的规划（期望 int8 量化跨卡）", {
+            "feasible": plan["feasible"],
+            "cross_bytes_used": plan["cross_bytes_used"],
+            "quantized": plan["quantized"],
+            "fp32_bytes": fp32_vector_bytes(DIM_IN),
+            "int8_bytes": int8_vector_bytes(DIM_IN),
+        })
+        st3 = cli.post("/batch/open", json=q_body).json()
+        pp("量化跨卡批次的实际字节用量", {
+            "status": st3["status"],
+            "usage": {k: v for k, v in st3["usage"].items()
+                      if k in ("cross_used", "cross_bytes_used",
+                               "cross_bytes_remaining", "cross_transfers")},
+            "token": st3["tokens"][0],
+        })
+
+        # 6. 逐条查询量化批次
+        pp("查询 q1", cli.get("/tokens/q1").json())
 
 
 if __name__ == "__main__":
